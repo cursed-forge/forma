@@ -4,7 +4,7 @@
 //!   sculta eval [--dialect pipe|compact] [--unit m|cm|mm|um|in|ft] [--strict|--no-strict] [--no-fs] [--allow-import-dir DIR] [--json] [--scene] [--out FILE] [--render PNG] [--draw SVG] [file|-]
 //!   sculta render [--scene] [--no-fs] [--allow-import-dir DIR] [--size 512] [--view quad|front|back|right|left|top|iso] --out preview.png [file|-]
 //!   sculta draw [--scene] [--no-fs] [--allow-import-dir DIR] --out blueprint.svg [file|-]
-//!   sculta inspect [--unit m|cm|mm|um|in|ft] [--yup|--no-yup] [--json] <file.(glb|obj|stl)>
+//!   sculta inspect [--unit m|cm|mm|um|in|ft] [--yup|--no-yup] [--max-faces N] [--max-import-mb N] [--json] <file.(glb|obj|stl)>
 //!   sculta spec [--dialect pipe|compact] [--topic TOPIC] [--gbnf]
 //!   sculta version | --version | -V
 
@@ -23,11 +23,11 @@ fn print_help() {
         "sculta {VERSION} — pure-Rust headless 3D polyhedral modeling engine for AI agents\n\
          \n\
          USAGE:\n\
-           sculta eval [--scene] [--out FILE] [--render PNG] [--view VIEW] [--size 512] [--draw SVG] [--unit UNIT] [--strict|--no-strict] [--no-fs] [--allow-import-dir DIR] [--critique] [--profile general|mechanical|print] [--raw-box] [--json] [--dialect pipe|compact] [file|-]\n\
+           sculta eval [--scene] [--out FILE] [--render PNG] [--view VIEW] [--size 512] [--draw SVG] [--unit UNIT] [--strict|--no-strict] [--no-fs] [--allow-import-dir DIR] [--max-faces N] [--max-import-mb N] [--critique] [--profile general|mechanical|print] [--raw-box] [--json] [--dialect pipe|compact] [file|-]\n\
            sculta lint [--unit UNIT] [--profile general|mechanical|print] [--strict|--no-strict] [--no-fs] [--allow-import-dir DIR] [--raw-box] [--contact-tolerance LEN] [--report-disjoint] [--json] [--dialect pipe|compact] [file|-]\n\
            sculta render [--scene] [--no-fs] [--allow-import-dir DIR] [--size 512] [--view quad|front|back|right|left|top|iso] --out preview.png [file|-]\n\
            sculta draw [--scene] [--no-fs] [--allow-import-dir DIR] --out blueprint.svg [file|-]\n\
-           sculta inspect [--unit m|cm|mm|um|in|ft] [--yup|--no-yup] [--json] <file.(glb|obj|stl)>\n\
+           sculta inspect [--unit m|cm|mm|um|in|ft] [--yup|--no-yup] [--max-faces N] [--max-import-mb N] [--json] <file.(glb|obj|stl)>\n\
            sculta spec [--dialect pipe|compact] [--topic deform|curves|uv|remesh|scene] [--gbnf]\n\
            sculta version | --version | -V\n\
            sculta --help\n\
@@ -41,6 +41,8 @@ fn print_help() {
            --size PX             Preview PNG size in pixels (default: 512)\n\
            --draw SVG            Emit 3-view orthographic blueprint SVG (combine with --scene for full assembly)\n\
            --unit, -u UNIT       Model unit: m|cm|mm|um|in|ft (default: m)\n\
+           --max-faces N         Face cap of imports and of each part (default: 200000); raise it for trusted high-poly files\n\
+           --max-import-mb N     Size cap of an imported file in MiB (default: 32)\n\
            --strict/--no-strict  Enforce watertight manifold geometry (default: --strict)\n\
            --critique            Run deterministic craftsmanship lint & assembly contact checks\n\
            --contact-tolerance L Absolute NEAR_GAP window in model units (default: 5e-4 * scene diagonal)\n\
@@ -56,6 +58,29 @@ fn print_help() {
            1  Script, I/O, or export error\n\
            2  Invalid CLI usage or flag\n\
            3  Strict manifold/invariant check failed"
+    );
+}
+
+/// Parse the value of `--max-faces` / `--max-import-mb` (a positive integer) or exit with code 2.
+fn parse_limit(args: &[String], i: usize) -> usize {
+    let Some(raw) = args.get(i + 1) else {
+        eprintln!("ERR: {} requires a positive integer", args[i]);
+        process::exit(2);
+    };
+    match raw.parse::<usize>() {
+        Ok(n) if n > 0 => n,
+        _ => {
+            eprintln!("ERR: {} requires a positive integer, got '{raw}'", args[i]);
+            process::exit(2);
+        }
+    }
+}
+
+/// Apply the import caps of `--max-faces` / `--max-import-mb` for this process (unset keeps a default).
+fn apply_import_limits(max_faces: Option<usize>, max_import_mb: Option<usize>) {
+    sculta_core::import::set_import_limits(
+        max_import_mb.map_or(0, |mb| mb.saturating_mul(1024 * 1024)),
+        max_faces.unwrap_or(0),
     );
 }
 
@@ -140,6 +165,8 @@ fn main() {
             let mut unit = Unit::default();
             let mut as_json = false;
             let mut yup: Option<bool> = None;
+            let mut max_faces: Option<usize> = None;
+            let mut max_import_mb: Option<usize> = None;
             let mut mesh_file: Option<String> = None;
             let mut i = 1;
             while i < args.len() {
@@ -167,6 +194,14 @@ fn main() {
                         yup = Some(false);
                         i += 1;
                     }
+                    "--max-faces" => {
+                        max_faces = Some(parse_limit(&args, i));
+                        i += 2;
+                    }
+                    "--max-import-mb" => {
+                        max_import_mb = Some(parse_limit(&args, i));
+                        i += 2;
+                    }
                     arg if arg.starts_with('-') => {
                         eprintln!("ERR: unknown flag '{arg}' for `sculta inspect`. Run `sculta --help`.");
                         process::exit(2);
@@ -187,8 +222,12 @@ fn main() {
             };
             let path = PathBuf::from(&path_str);
             let t0 = std::time::Instant::now();
+            apply_import_limits(max_faces, max_import_mb);
             let mut scene = Scene::new();
             scene.unit = unit;
+            if let Some(n) = max_faces {
+                scene.max_faces_per_part = n;
+            }
             match scene.load_asset_mesh_with_opts(&path_str, yup) {
                 Ok(mesh) => {
                     let inv = MeshInvariants::compute(&mesh);
@@ -246,6 +285,8 @@ fn main() {
     let mut strict = true;
     let mut allow_fs_import = true;
     let mut fs_import_root: Option<PathBuf> = None;
+    let mut max_faces: Option<usize> = None;
+    let mut max_import_mb: Option<usize> = None;
     let mut critique = is_lint_cmd;
     let mut lint_profile = LintProfile::General;
     let mut include_raw_box = false;
@@ -350,6 +391,14 @@ fn main() {
                 allow_fs_import = false;
                 i += 1;
             }
+            "--max-faces" => {
+                max_faces = Some(parse_limit(&args, i));
+                i += 2;
+            }
+            "--max-import-mb" => {
+                max_import_mb = Some(parse_limit(&args, i));
+                i += 2;
+            }
             "--allow-import-dir" | "--fs-root" => {
                 if i + 1 >= args.len() {
                     eprintln!("ERR: {} requires a directory path", args[i]);
@@ -449,8 +498,12 @@ fn main() {
         },
     };
 
+    apply_import_limits(max_faces, max_import_mb);
     let mut scene = Scene::new();
     scene.strict_manifold = strict;
+    if let Some(n) = max_faces {
+        scene.max_faces_per_part = n;
+    }
     scene.allow_fs_import = allow_fs_import;
     scene.fs_import_root = fs_import_root;
     if let Some(u) = unit {
